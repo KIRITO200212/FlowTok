@@ -153,7 +153,7 @@ class FlowTok(nn.Module):
         self.t_embedder = TimestepEmbedder(hidden_size)
         self.y_embedder = LabelEmbedder(num_classes, hidden_size)
         
-        self.use_t2t_temperature = config.use_t2t_temperature
+        self.use_t2t_temperature = getattr(config, "use_t2t_temperature", False)
         if self.use_t2t_temperature:
             self.t2t_temperature = nn.Parameter(torch.log(torch.tensor(1/0.07)))
         else:

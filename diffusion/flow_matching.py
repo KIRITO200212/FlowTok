@@ -243,7 +243,7 @@ class FlowMatching(nn.Module):
             x0_norm = F.normalize(x0_flat, dim=-1)  # Shape: [B, L*C]
             cond_norm = F.normalize(cond_flat, dim=-1)  # Shape: [B, L*C]
 
-            logit_scale = t2t_temperature.exp()
+            logit_scale = (t2t_temperature.exp() if t2t_temperature is not None else x0.new_tensor(14.285714))
             logits_per_x0 = logit_scale * x0_norm @ cond_norm.T  # Shape: [B, L, L]
             logits_per_cond = logit_scale * cond_norm @ x0_norm.T  # Shape: [B, L, L]
 

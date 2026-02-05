@@ -1,0 +1,24 @@
+# python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+.ipynb_checkpoints/
+
+# datasets / outputs
+runs/
+samples/
+*.tar
+*.tar.gz
+*.pt
+*.pth
+*.ckpt
+
+# local assets / caches
+assets/
+checkpoints/
+.cache/
+wandb/
+
+# misc
+requirements.txt.bak

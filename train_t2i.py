@@ -250,7 +250,7 @@ def train(config):
 
             if train_state.step >= config.train.n_steps:
                 accelerator.print(
-                    f"Finishing training: Global step is >= Max train steps: {train_state.step} >= {config.training.max_train_steps}"
+                    f"Finishing training: Global step is >= Max train steps: {train_state.step} >= {config.train.n_steps}"
                 )
                 break
         accelerator.wait_for_everyone()

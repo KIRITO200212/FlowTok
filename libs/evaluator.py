@@ -312,6 +312,8 @@ class TextCondBertEvaluator:
             diff = mu_real - mu_fake
 
             # Product might be almost singular.
+            sigma_real = sigma_real.double()
+            sigma_fake = sigma_fake.double()
             covmean, _ = linalg.sqrtm(sigma_real.mm(sigma_fake).numpy(), disp=False)
             # Numerical error might give slight imaginary component.
             if np.iscomplexobj(covmean):

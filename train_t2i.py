@@ -42,6 +42,7 @@ def train(config):
         os.makedirs(config.ckpt_root, exist_ok=True)
         os.makedirs(config.sample_dir, exist_ok=True)
     accelerator.wait_for_everyone()
+
     if accelerator.is_main_process:
         utils.set_logger(log_level='info', fname=os.path.join(config.workdir, 'output.log'))
         logging.info(config)
@@ -50,6 +51,9 @@ def train(config):
         builtins.print = lambda *args: None
     logging.info(f'Run on {accelerator.num_processes} devices')
 
+    # -----------------------
+    # Dataset
+    # -----------------------
     if config.dataset.pretokenized:
         dataset = PretokenizedWebDataset(
             train_shards_path=config.dataset.train_shards_path_or_url,
@@ -81,12 +85,16 @@ def train(config):
         )
     train_dataloader, eval_dataloader = dataset.train_dataloader, dataset.eval_dataloader
 
+    # -----------------------
+    # Train state / model
+    # -----------------------
     train_state = utils.initialize_train_state(config, device)
     nnet, nnet_ema, optimizer = accelerator.prepare(
-        train_state.nnet, train_state.nnet_ema, train_state.optimizer)
+        train_state.nnet, train_state.nnet_ema, train_state.optimizer
+    )
     lr_scheduler = train_state.lr_scheduler
     train_state.resume(config.ckpt_root)
-    
+
     # Flow-TiTok
     autoencoder = FlowTiTok(config)
     autoencoder.load_state_dict(torch.load(config.tokenizer_checkpoint, map_location="cpu"))
@@ -103,16 +111,30 @@ def train(config):
     clip_encoder.requires_grad_(False)
     clip_encoder.to(device)
 
-    ClipSocre_model = None
+    ClipSocre_model = None  # (unused)
 
-    # Evaluator
-    evaluator = TextCondBertEvaluator(
-        device=accelerator.device,
-        enable_fid=True,
-        stat_path="/opt/tiger/ju/data/coco30k_fid_stat.pth",
+    # -----------------------
+    # Evaluator (from config.eval)
+    # -----------------------
+    eval_cfg = config.get("eval", ml_collections.ConfigDict())
+    eval_enable_fid = bool(eval_cfg.get("enable_fid", False))
+    eval_sample_steps = int(eval_cfg.get("sample_steps", 50))
+    eval_max_batches = eval_cfg.get("max_eval_batches", None)
+
+    evaluator = None
+    if eval_enable_fid:
+        evaluator = TextCondBertEvaluator(
+            device=accelerator.device,
+            enable_fid=True,
+            stat_path=str(eval_cfg.get("fid_stat_path", "")),
+            inception_weights_path=str(eval_cfg.get("inception_weights_path", "")),
+            use_dummy_fid_stat=bool(eval_cfg.get("use_dummy_fid_stat", False)),
+        )
+
+    _flow_mathcing_model = FlowMatching(
+        noising_type=config.nnet.model_args.noising_type,
+        noising_scale=config.nnet.model_args.noising_scale,
     )
-
-    _flow_mathcing_model = FlowMatching(noising_type=config.nnet.model_args.noising_type, noising_scale=config.nnet.model_args.noising_scale)
 
     def train_step(_batch):
         _metrics = dict()
@@ -122,32 +144,35 @@ def train(config):
             _batch_img = None
             _z = _batch["tokens"].to(accelerator.device, memory_format=torch.contiguous_format, non_blocking=True)
             bsz = _z.shape[0]
-            _z = _z.reshape(bsz, config.vq_model.token_size * 2, 1, -1) # [B, C, 1, L]
+            _z = _z.reshape(bsz, config.vq_model.token_size * 2, 1, -1)  # [B, C, 1, L]
             posterior = DiagonalGaussianDistribution(_z)
             _z = posterior.sample().mul_(config.vq_model.scale_factor)
-            _z = _z.squeeze(2).permute(0,2,1) # [B, L, C]
+            _z = _z.squeeze(2).permute(0, 2, 1)  # [B, L, C]
         else:
             _batch_img = _batch["image"].to(accelerator.device, memory_format=torch.contiguous_format, non_blocking=True)
             with torch.no_grad():
-                _z = autoencoder.encode(_batch_img)[0].mul_(config.vq_model.scale_factor) # [B, C, 1, L]
-                _z = _z.squeeze(2).permute(0,2,1) # [B, L, C]
-        
+                _z = autoencoder.encode(_batch_img)[0].mul_(config.vq_model.scale_factor)  # [B, C, 1, L]
+                _z = _z.squeeze(2).permute(0, 2, 1)  # [B, L, C]
+
         _batch_txt = _batch["text"]
         with torch.no_grad():
             text_tokens = clip_tokenizer(_batch_txt).to(accelerator.device)
             cast_dtype = clip_encoder.transformer.get_cast_dtype()
-            text_tokens = clip_encoder.token_embedding(text_tokens).to(cast_dtype)  # [batch_size, n_ctx, d_model]
+            text_tokens = clip_encoder.token_embedding(text_tokens).to(cast_dtype)  # [B, n_ctx, d_model]
             text_tokens = text_tokens + clip_encoder.positional_embedding.to(cast_dtype)
             text_tokens = text_tokens.permute(1, 0, 2)  # NLD -> LND
             text_tokens = clip_encoder.transformer(text_tokens, attn_mask=clip_encoder.attn_mask)
             text_tokens = text_tokens.permute(1, 0, 2)  # LND -> NLD
-            text_tokens = clip_encoder.ln_final(text_tokens)  # [batch_size, n_ctx, transformer.width]
-            
-        loss, loss_dict = _flow_mathcing_model(_z, nnet, cond=text_tokens, all_config=config, batch_img_clip=_batch_img)
+            text_tokens = clip_encoder.ln_final(text_tokens)
+
+        loss, loss_dict = _flow_mathcing_model(
+            _z, nnet, cond=text_tokens, all_config=config, batch_img_clip=_batch_img
+        )
 
         _metrics['loss'] = accelerator.gather(loss.detach()).mean()
         for key in loss_dict.keys():
             _metrics[key] = accelerator.gather(loss_dict[key].detach()).mean()
+
         accelerator.backward(loss.mean())
         optimizer.step()
         lr_scheduler.step()
@@ -161,27 +186,35 @@ def train(config):
 
             text_tokens = clip_tokenizer(_batch_txt).to(accelerator.device)
             cast_dtype = clip_encoder.transformer.get_cast_dtype()
-            text_tokens = clip_encoder.token_embedding(text_tokens).to(cast_dtype)  # [batch_size, n_ctx, d_model]
+            text_tokens = clip_encoder.token_embedding(text_tokens).to(cast_dtype)
             text_tokens = text_tokens + clip_encoder.positional_embedding.to(cast_dtype)
-            text_tokens = text_tokens.permute(1, 0, 2)  # NLD -> LND
+            text_tokens = text_tokens.permute(1, 0, 2)
             text_tokens = clip_encoder.transformer(text_tokens, attn_mask=clip_encoder.attn_mask)
-            text_tokens = text_tokens.permute(1, 0, 2)  # LND -> NLD
-            text_tokens = clip_encoder.ln_final(text_tokens)  # [batch_size, n_ctx, transformer.width]
+            text_tokens = text_tokens.permute(1, 0, 2)
+            text_tokens = clip_encoder.ln_final(text_tokens)
 
             _z_x0, _, _ = nnet_ema(text_tokens, text_encoder=True)
 
             if config.nnet.model_args.noising_type != "none":
                 _z_x0 = _z_x0 + torch.randn_like(_z_x0) * config.sample.noise_scale
-            
+
             assert config.sample.scale > 1
             _cfg = config.sample.scale
-
             has_null_indicator = True
 
-            ode_solver = ODEEulerFlowMatchingSolver(nnet_ema, step_size_type="step_in_dsigma", guidance_scale=_cfg)
-            _z, _ = ode_solver.sample(x_T=_z_x0, batch_size=_n_samples, sample_steps=_sample_steps, unconditional_guidance_scale=_cfg, has_null_indicator=has_null_indicator)
-            _z = _z.permute(0,2,1).unsqueeze(2)
-
+            ode_solver = ODEEulerFlowMatchingSolver(
+                nnet_ema,
+                step_size_type="step_in_dsigma",
+                guidance_scale=_cfg
+            )
+            _z, _ = ode_solver.sample(
+                x_T=_z_x0,
+                batch_size=_n_samples,
+                sample_steps=_sample_steps,
+                unconditional_guidance_scale=_cfg,
+                has_null_indicator=has_null_indicator
+            )
+            _z = _z.permute(0, 2, 1).unsqueeze(2)
             image_unprocessed = autoencoder.decode_tokens(_z / config.vq_model.scale_factor, text_guidance=text_tokens)
 
             if return_clipScore:
@@ -191,22 +224,38 @@ def train(config):
                 return image_unprocessed
 
     def eval_step(evaluate_dataloader, sample_steps):
-        logging.info(f'eval_step: sample_steps={sample_steps}, algorithm=ODE_Euler_Flow_Matching_Solver, '
-                     f'mini_batch_size={config.sample.mini_batch_size}')
+        if not eval_enable_fid:
+            logging.info("eval_step: skipped (config.eval.enable_fid=False)")
+            return None
+
+        logging.info(
+            f'eval_step: sample_steps={sample_steps}, algorithm=ODE_Euler_Flow_Matching_Solver, '
+            f'mini_batch_size={config.sample.mini_batch_size}, max_eval_batches={eval_max_batches}'
+        )
+
+        # IMPORTANT: reset each time, otherwise FID accumulates across checkpoints
+        evaluator.reset_metrics()
 
         for i, batch in enumerate(evaluate_dataloader):
             captions = batch['text']
             num_generated_images = len(captions)
-            samples = ode_fm_solver_sample(nnet, num_generated_images, sample_steps, batch, return_clipScore=False, ClipSocre_model=None)
+
+            # NOTE: keep behavior consistent with your current code (uses nnet, not nnet_ema)
+            samples = ode_fm_solver_sample(nnet, num_generated_images, sample_steps, batch, return_clipScore=False)
+
             generated = torch.clamp(samples, 0.0, 1.0) * 255.0
             evaluated_image = torch.round(generated) / 255.0
+
             evaluator.update(evaluated_image, captions)
+
             if i % 50 == 0:
                 print(f"Evaluation step {i}")
 
+            if eval_max_batches is not None and (i + 1) >= int(eval_max_batches):
+                break
+
         eval_scores = evaluator.result()
         _fid = torch.tensor(eval_scores["FID"], device=device)
-
         return _fid.item()
 
     logging.info(f'Start fitting, step={train_state.step}, mixed_precision={config.mixed_precision}')
@@ -222,18 +271,23 @@ def train(config):
                 logging.info(utils.dct2str(dict(step=train_state.step, **metrics)))
                 logging.info(config.workdir)
 
-            ############# save rigid image
+            # save grid
             if train_state.step % config.train.eval_interval == 0:
                 torch.cuda.empty_cache()
                 logging.info('Save a grid of images...')
-                samples = ode_fm_solver_sample(nnet_ema, _n_samples=config.train.n_samples_eval, _sample_steps=50, batch=batch)
+                samples = ode_fm_solver_sample(
+                    nnet_ema,
+                    _n_samples=config.train.n_samples_eval,
+                    _sample_steps=eval_sample_steps,
+                    batch=batch
+                )
                 samples = make_grid(samples, 5)
                 if accelerator.is_main_process:
                     save_image(samples, os.path.join(config.sample_dir, f'{train_state.step}.png'))
                 accelerator.wait_for_everyone()
                 torch.cuda.empty_cache()
 
-            ############ save checkpoint and evaluate results
+            # save checkpoint and evaluate
             if train_state.step % config.train.save_interval == 0 or train_state.step == config.train.n_steps:
                 torch.cuda.empty_cache()
                 logging.info(f'Save and eval checkpoint {train_state.step}...')
@@ -242,9 +296,12 @@ def train(config):
                     train_state.save(os.path.join(config.ckpt_root, f'{train_state.step}.ckpt'))
                 accelerator.wait_for_everyone()
 
-                fid = eval_step(evaluate_dataloader=eval_dataloader, sample_steps=50)  # calculate fid of the saved checkpoint
-                step_fid.append((train_state.step, fid))
-                print(f'step: {train_state.step}, fid: {fid}')
+                fid = eval_step(evaluate_dataloader=eval_dataloader, sample_steps=eval_sample_steps)
+                if fid is not None:
+                    step_fid.append((train_state.step, fid))
+                    print(f'step: {train_state.step}, fid: {fid}')
+                else:
+                    print(f'step: {train_state.step}, fid: <skipped>')
 
                 torch.cuda.empty_cache()
 
@@ -253,6 +310,7 @@ def train(config):
                     f"Finishing training: Global step is >= Max train steps: {train_state.step} >= {config.train.n_steps}"
                 )
                 break
+
         accelerator.wait_for_everyone()
 
     logging.info(f'Finish fitting, step={train_state.step}')
@@ -261,8 +319,7 @@ def train(config):
 
 
 FLAGS = flags.FLAGS
-config_flags.DEFINE_config_file(
-    "config", None, "Training configuration.", lock_config=False)
+config_flags.DEFINE_config_file("config", None, "Training configuration.", lock_config=False)
 flags.mark_flags_as_required(["config"])
 flags.DEFINE_string("workdir", None, "Work unit directory.")
 
